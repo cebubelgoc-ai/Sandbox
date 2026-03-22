@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BlockWorld — Multiplayer</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; font-family: 'Courier New', monospace; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; top: 14px; left: 14px;
+    color: rgba(255,255,255,0.4); font-size: 11px;
+    line-height: 1.9; pointer-events: none; letter-spacing: 0.05em;
+  }
+  #hud span { color: rgba(255,255,255,0.85); }
+  #badge {
+    position: fixed; top: 14px; right: 14px;
+    display: flex; align-items: center; gap: 7px;
+    color: rgba(255,255,255,0.5); font-size: 11px;
+    letter-spacing: 0.1em; pointer-events: none;
+  }
+  #myDot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+  #toast {
+    position: fixed; bottom: 18px; left: 50%;
+    transform: translateX(-50%);
+    background: rgba(255,255,255,0.07);
+    border: 1px solid rgba(255,255,255,0.1);
+    color: rgba(255,255,255,0.5); font-size: 11px;
+    padding: 7px 16px; border-radius: 3px;
+    letter-spacing: 0.06em; pointer-events: none;
+    transition: opacity 0.8s; white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  PLAYERS <span id="playerCount">1</span><br>
+  BLOCKS &nbsp;<span id="blockCount">0</span>
+</div>
+<div id="badge">
+  <div id="myDot"></div>
+  <span id="myId">----</span>
+</div>
+<div id="toast">A / D — ходьба &nbsp;·&nbsp; ПРОБЕЛ — прыжок &nbsp;·&nbsp; ЛКМ — поставить блок &nbsp;·&nbsp; ПКМ — убрать</div>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
+<script>
+const firebaseConfig = {
+  apiKey:            "AIzaSyAEUXHOjOvNmZ-zKiT_RYdmuK7N8jGw7ow",
+  authDomain:        "sandbox-bf023.firebaseapp.com",
+  databaseURL:       "https://sandbox-bf023-default-rtdb.firebaseio.com",
+  projectId:         "sandbox-bf023",
+  storageBucket:     "sandbox-bf023.firebasestorage.app",
+  messagingSenderId: "926133511096",
+  appId:             "1:926133511096:web:95667ce9e2425c3f01654d"
+};
+firebase.initializeApp(firebaseConfig);
+const db = firebase.database();
+
+// ── Identity ───────────────────────────────────────────────────────────────
+const CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const playerId = Array.from({length:4}, () => CHARS[Math.random()*CHARS.length|0]).join('');
+const playerColor = `hsl(${Math.random()*360|0},85%,62%)`;
+document.getElementById('myId').textContent = playerId;
+document.getElementById('myDot').style.background = playerColor;
+
+// ── Canvas ─────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+function resize() { canvas.width = window.innerWidth; canvas.height = window.innerHeight; }
+resize();
+window.addEventListener('resize', resize);
+
+// ── World constants ────────────────────────────────────────────────────────
+const B         = 32;    // px per block
+const CHUNK_W   = 16;    // blocks per chunk horizontally
+const GROUND_Y  = 0;     // top surface of ground (block row 0)
+const GROUND_DEPTH = 8;  // how many layers deep ground goes (0..7)
+const PW = 0.78;
+const PH = 1.6;
+
+// Physics
+const GRAVITY  = 30;
+const JUMP_VEL = -12;
+const WALK_SPD = 7;
+const TERM_VEL = 22;
+
+// ── Blocks ─────────────────────────────────────────────────────────────────
+const blocks = {};        // "bx_by" → true  (local mirror)
+const generatedChunks = new Set(); // chunk ids we've already seeded
+const blocksRef = db.ref('blocks');
+const chunksRef = db.ref('chunks'); // tracks which chunks were generated
+
+// Generate one chunk of flat ground + deep fill
+function generateChunk(cx) {
+  const key = `${cx}`;
+  chunksRef.child(key).once('value', snap => {
+    if (snap.exists()) return; // already generated
+    chunksRef.child(key).set(true);
+    const startX = cx * CHUNK_W;
+    const u = {};
+    for (let x = startX; x < startX + CHUNK_W; x++) {
+      for (let dy = 0; dy < GROUND_DEPTH; dy++) {
+        u[`${x}_${dy}`] = true;
+      }
+    }
+    blocksRef.update(u);
+  });
+}
+
+// Generate chunks around a world-x position
+function ensureChunks(worldX) {
+  const cx = Math.floor(worldX / CHUNK_W);
+  for (let dc = -3; dc <= 3; dc++) {
+    const c = cx + dc;
+    if (!generatedChunks.has(c)) {
+      generatedChunks.add(c);
+      generateChunk(c);
+    }
+  }
+}
+
+// Sync all blocks from Firebase
+blocksRef.on('value', snap => {
+  const d = snap.val() || {};
+  Object.keys(blocks).forEach(k => delete blocks[k]);
+  Object.assign(blocks, d);
+  document.getElementById('blockCount').textContent = Object.keys(blocks).length;
+});
+
+function solid(bx, by) { return !!blocks[`${Math.floor(bx)}_${Math.floor(by)}`]; }
+function placeBlock(bx, by)  { blocksRef.child(`${bx}_${by}`).set(true); }
+function removeBlock(bx, by) { blocksRef.child(`${bx}_${by}`).remove(); }
+
+// ── Player ─────────────────────────────────────────────────────────────────
+// Спавн: x=0, y = GROUND_Y - PH (прямо над поверхностью)
+const me = {
+  x: -PW / 2,
+  y: GROUND_Y - PH,  // = -1.6 — над первым рядом земли
+  vx: 0, vy: 0,
+  onGround: false, facing: 1,
+  spawned: false  // ждём пока блоки загрузятся из Firebase
+};
+
+// ── Others ─────────────────────────────────────────────────────────────────
+const others = {};
+const myRef = db.ref(`players/${playerId}`);
+myRef.onDisconnect().remove();
+db.ref('players').on('value', snap => {
+  const d = snap.val() || {};
+  Object.keys(others).forEach(k => delete others[k]);
+  Object.assign(others, d);
+  delete others[playerId];
+  document.getElementById('playerCount').textContent = Object.keys(others).length + 1;
+});
+
+// ── Camera ─────────────────────────────────────────────────────────────────
+const cam = { x: 0, y: GROUND_Y - 5 };
+
+function w2s(wx, wy) {
+  return {
+    sx: (wx - cam.x) * B + canvas.width  / 2,
+    sy: (wy - cam.y) * B + canvas.height / 2
+  };
+}
+function s2b(sx, sy) {
+  return {
+    bx: Math.floor((sx - canvas.width  / 2) / B + cam.x),
+    by: Math.floor((sy - canvas.height / 2) / B + cam.y)
+  };
+}
+
+// ── Input ──────────────────────────────────────────────────────────────────
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code))
+    e.preventDefault();
+});
+window.addEventListener('keyup', e => keys[e.code] = false);
+
+let mousePos = { x: canvas.width/2, y: canvas.height/2 };
+canvas.addEventListener('mousemove', e => { mousePos.x = e.clientX; mousePos.y = e.clientY; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+let dragBtn = -1;
+function doBlock(cx, cy, btn) {
+  const { bx, by } = s2b(cx, cy);
+  if (btn === 0) placeBlock(bx, by);
+  if (btn === 2) removeBlock(bx, by);
+}
+canvas.addEventListener('mousedown', e => { dragBtn = e.button; doBlock(e.clientX, e.clientY, e.button); });
+window.addEventListener('mouseup', () => { dragBtn = -1; });
+canvas.addEventListener('mousemove', e => { if (dragBtn >= 0) doBlock(e.clientX, e.clientY, dragBtn); });
+
+// ── Collision ──────────────────────────────────────────────────────────────
+function overlaps(px, py) {
+  const x0 = Math.floor(px), x1 = Math.floor(px + PW - 0.001);
+  const y0 = Math.floor(py), y1 = Math.floor(py + PH - 0.001);
+  for (let bx = x0; bx <= x1; bx++)
+    for (let by = y0; by <= y1; by++)
+      if (solid(bx, by)) return true;
+  return false;
+}
+
+// Найти первый твёрдый блок под точкой x, начиная с y вниз
+function findGround(worldX) {
+  const bx = Math.floor(worldX);
+  for (let by = -10; by < 20; by++) {
+    if (solid(bx, by)) return by; // верхний край блока
+  }
+  return GROUND_Y; // fallback
+}
+
+// ── Physics ────────────────────────────────────────────────────────────────
+let syncT = 0;
+let blocksLoaded = false;
+
+// Ждём первую загрузку блоков, потом фиксируем спавн
+blocksRef.once('value', () => { blocksLoaded = true; });
+
+function physics(dt) {
+  // Генерируем чанки вокруг игрока
+  ensureChunks(me.x);
+
+  // Как только блоки загрузились — ставим игрока правильно
+  if (blocksLoaded && !me.spawned) {
+    me.spawned = true;
+    const groundRow = findGround(0);
+    me.y = groundRow - PH;
+    me.vy = 0;
+    cam.y = me.y - 3;
+  }
+
+  let mx = 0;
+  if (keys['KeyA'] || keys['ArrowLeft'])  { mx -= 1; me.facing = -1; }
+  if (keys['KeyD'] || keys['ArrowRight']) { mx += 1; me.facing =  1; }
+  me.vx = mx * WALK_SPD;
+
+  if ((keys['Space'] || keys['KeyW'] || keys['ArrowUp']) && me.onGround) {
+    me.vy = JUMP_VEL; me.onGround = false;
+  }
+
+  me.vy = Math.min(me.vy + GRAVITY * dt, TERM_VEL);
+
+  const nx = me.x + me.vx * dt;
+  if (!overlaps(nx, me.y)) { me.x = nx; } else { me.vx = 0; }
+
+  const ny = me.y + me.vy * dt;
+  if (!overlaps(me.x, ny)) {
+    me.y = ny;
+    if (me.vy > 0) me.onGround = false;
+  } else {
+    if (me.vy > 0) me.onGround = true;
+    me.vy = 0;
+  }
+
+  // Camera smooth follow — земля в нижней трети экрана
+  const tx = me.x + PW / 2;
+  const ty = me.y + PH / 2 - 3;
+  cam.x += (tx - cam.x) * Math.min(1, dt * 9);
+  cam.y += (ty - cam.y) * Math.min(1, dt * 9);
+
+  syncT += dt;
+  if (syncT >= 0.05) {
+    syncT = 0;
+    myRef.set({ x: me.x, y: me.y, color: playerColor, name: playerId });
+  }
+}
+
+// ── Draw ───────────────────────────────────────────────────────────────────
+// Цвет блока по глубине
+function blockColor(by) {
+  if (by === 0) return '#cdd3df';  // верхний — трава
+  if (by === 1) return '#a8b0be';  // земля
+  if (by <= 3)  return '#8890a0';  // грунт
+  return '#606878';                // камень
+}
+
+function drawBlock(bx, by) {
+  const { sx, sy } = w2s(bx, by);
+  ctx.fillStyle = blockColor(by);
+  ctx.fillRect(sx, sy, B - 1, B - 1);
+  // Top highlight only on surface row
+  if (by === 0) {
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    ctx.fillRect(sx, sy, B - 1, 3);
+  }
+  // Bottom/right shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  ctx.fillRect(sx, sy + B - 3, B - 1, 3);
+  ctx.fillRect(sx + B - 3, sy, 3, B - 1);
+}
+
+function drawChar(px, py, color, name, isMe) {
+  const { sx, sy } = w2s(px, py);
+  const pw = PW * B, ph = PH * B;
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  ctx.beginPath();
+  ctx.ellipse(sx + pw/2, sy + ph + 2, pw*0.48, 3, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // Body
+  ctx.fillStyle = color;
+  ctx.fillRect(sx, sy, pw, ph);
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.fillRect(sx, sy + ph*0.65, pw, ph*0.35);
+
+  // Eyes
+  const ew = pw*0.18, eh = pw*0.2, ey = sy + ph*0.2;
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(sx + pw*0.15, ey, ew, eh);
+  ctx.fillRect(sx + pw*0.58, ey, ew, eh);
+  ctx.fillStyle = '#111';
+  const po = isMe ? me.facing * 2 : 2;
+  ctx.fillRect(sx + pw*0.15 + po, ey + 2, ew*0.55, eh*0.55);
+  ctx.fillRect(sx + pw*0.58 + po, ey + 2, ew*0.55, eh*0.55);
+
+  // Name tag
+  ctx.font = `bold ${isMe?11:10}px 'Courier New'`;
+  ctx.textAlign = 'center';
+  const tw = ctx.measureText(name).width + 10;
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(sx + pw/2 - tw/2, sy - 18, tw, 13);
+  ctx.fillStyle = isMe ? '#fff' : color;
+  ctx.globalAlpha = 0.95;
+  ctx.fillText(name, sx + pw/2, sy - 8);
+  ctx.globalAlpha = 1;
+}
+
+function drawGhost() {
+  const { bx, by } = s2b(mousePos.x, mousePos.y);
+  const { sx, sy } = w2s(bx, by);
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  ctx.fillRect(sx, sy, B-1, B-1);
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(sx+0.5, sy+0.5, B-2, B-2);
+}
+
+// Loading screen
+function drawLoading() {
+  const W = canvas.width, H = canvas.height;
+  ctx.fillStyle = '#0b0f1a';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.font = '14px Courier New';
+  ctx.textAlign = 'center';
+  ctx.fillText('загрузка мира...', W/2, H/2);
+}
+
+// Stars (fixed screen positions)
+const stars = Array.from({length:140}, () => ({
+  rx: Math.random(), ry: Math.random(),
+  r: Math.random()*1.1+0.3, a: Math.random()*0.45+0.15
+}));
+
+// ── Main loop ──────────────────────────────────────────────────────────────
+let lastTime = 0;
+function render(ts) {
+  const dt = Math.min((ts - lastTime)/1000, 0.05);
+  lastTime = ts;
+
+  if (!blocksLoaded) {
+    drawLoading();
+    requestAnimationFrame(render);
+    return;
+  }
+
+  physics(dt);
+
+  const W = canvas.width, H = canvas.height;
+  const groundScreenY = w2s(0, GROUND_Y).sy;
+
+  // Sky
+  ctx.fillStyle = '#0b0f1a';
+  ctx.fillRect(0, 0, W, H);
+
+  // Underground bg
+  if (groundScreenY < H) {
+    ctx.fillStyle = '#06080f';
+    ctx.fillRect(0, groundScreenY, W, H - groundScreenY);
+  }
+
+  // Stars (only above ground)
+  const starLimit = Math.max(0, groundScreenY);
+  for (const s of stars) {
+    const sy2 = s.ry * starLimit;
+    if (sy2 < 0) continue;
+    ctx.fillStyle = `rgba(255,255,255,${s.a})`;
+    ctx.beginPath();
+    ctx.arc(s.rx * W, sy2, s.r, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  // Grid
+  ctx.strokeStyle = 'rgba(255,255,255,0.018)';
+  ctx.lineWidth = 0.5;
+  const gox = (((-cam.x*B)%B)+B)%B + (W/2)%B;
+  const goy = (((-cam.y*B)%B)+B)%B + (H/2)%B;
+  ctx.beginPath();
+  for (let x = gox-B; x < W+B; x += B) { ctx.moveTo(x,0); ctx.lineTo(x,H); }
+  for (let y = goy-B; y < H+B; y += B) { ctx.moveTo(0,y); ctx.lineTo(W,y); }
+  ctx.stroke();
+
+  // Blocks
+  const bx0 = Math.floor(cam.x - W/2/B) - 1;
+  const bx1 = Math.ceil (cam.x + W/2/B) + 1;
+  const by0 = Math.floor(cam.y - H/2/B) - 1;
+  const by1 = Math.ceil (cam.y + H/2/B) + 1;
+  for (let bx = bx0; bx <= bx1; bx++)
+    for (let by = by0; by <= by1; by++)
+      if (blocks[`${bx}_${by}`]) drawBlock(bx, by);
+
+  // Other players
+  for (const [id, p] of Object.entries(others))
+    drawChar(p.x, p.y, p.color||'#fff', p.name||id, false);
+
+  // My player
+  drawChar(me.x, me.y, playerColor, playerId, true);
+  drawGhost();
+
+  requestAnimationFrame(render);
+}
+
+setTimeout(() => { document.getElementById('toast').style.opacity='0'; }, 6000);
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
